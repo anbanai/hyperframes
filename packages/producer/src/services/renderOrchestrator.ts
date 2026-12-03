@@ -237,7 +237,7 @@ import {
   pickAutoGpuModeFromCalibration,
   runCaptureCalibration,
   settleAutoGpuChoice,
-  selectCaptureCalibrationFrames,
+  selectCaptureCalibrationFramesToPrepare,
   shouldCalibrateSoftwareGpu,
 } from "./render/captureCost.js";
 import { gpuChoiceStore, readGpuChoice, writeGpuChoice } from "./render/gpuChoice.js";
@@ -281,7 +281,12 @@ import {
   type VideoLayerPlan,
 } from "./render/videoLayerPassthroughPlan.js";
 import { runAudioStage } from "./render/stages/audioStage.js";
-import { inspectDiskCaptureHeadroom, runCaptureStage } from "./render/stages/captureStage.js";
+import {
+  calibratedDiskCaptureFits,
+  freeDiskBytesAt,
+  inspectDiskCaptureHeadroom,
+  runCaptureStage,
+} from "./render/stages/captureStage.js";
 import {
   type CaptureStreamingStageResult,
   resolveCaptureStallTimeoutMs,
@@ -1303,7 +1308,7 @@ export function firstFrameWindowMs(probeStartupMs: number | undefined): number {
   return Math.max(FIRST_FRAME_STALL_MS, Math.min(FIRST_FRAME_STALL_CEILING_MS, fromStartup));
 }
 
-/** The no-progress rule for capture stages that have no watchdog of their own: disk, HDR, chunk. Once
+/** The no-progress rule that ends a capture stage, even one stuck on a call that never returns. Once
  * `totalFrames` have landed the frame count can no longer change, so the stage is judged on the tail budget. */
 export function frameStallRule(
   job: { framesRendered?: number },
@@ -4484,7 +4489,7 @@ async function executeRenderPipeline(input: {
       // those here, outside its timing, and removed when it ends however it ends.
       const calibrationFrames = videoFrameWindow
         ? await buildSegmentVideoFrames().forFrames(
-            selectCaptureCalibrationFrames(totalFrames),
+            selectCaptureCalibrationFramesToPrepare(totalFrames),
             "calibration",
           )
         : undefined;
@@ -4879,6 +4884,33 @@ async function executeRenderPipeline(input: {
       // set the kill switch — i.e. exactly the population the Phase 1b flip
       // would move. Observability-only, no log noise on the default path.
       updateCaptureObservability({ captureParallelStream: "eligible_off" });
+    }
+
+    // Frames that will not fit on disk stream into the encoder on one worker instead, decided here
+    // once: past this point a disk shortfall can only fail the render.
+    const forcedParallelStream = deParallelStreamForced || captureParallelStreamForced;
+    if (
+      workerCount > 1 &&
+      captureCalibration !== undefined &&
+      !captureParallelStreamArgs.layeredOrEffectRoute &&
+      !explainStreamingEncodeGate(
+        cfg,
+        outputFormat,
+        workerCount,
+        job.duration,
+        forcedParallelStream,
+      ).enabled &&
+      explainStreamingEncodeGate(cfg, outputFormat, 1, job.duration).enabled &&
+      !calibratedDiskCaptureFits(captureCalibration.samples, totalFrames, freeDiskBytesAt(workDir))
+    ) {
+      log.info(
+        `[Render] ${workerCount}-worker capture would store more frames than the disk has room for; ` +
+          "streaming them into the encoder on one worker instead.",
+      );
+      observability.checkpoint("worker_resolution", "disk lacks room; streaming on one worker", {
+        workerCount,
+      });
+      workerCount = 1;
     }
 
     if (workerCount > 1 && probeSession) {
@@ -5543,7 +5575,7 @@ async function executeRenderPipeline(input: {
             observability,
             "capture_streaming",
             captureStageObservationData(),
-            () =>
+            (openAttempt) =>
               runCaptureStreamingStage({
                 fileServer: activeFileServer,
                 workDir,
@@ -5591,7 +5623,9 @@ async function executeRenderPipeline(input: {
                     : parallelCaptureMode === "beginframe"
                       ? "BeginFrame"
                       : "screenshot",
+                openAttempt,
               }),
+            { stall: frameStallRule(job, totalFrames, perfStages.browserProbeMs) },
           );
         };
         let streamingRes;
@@ -6041,6 +6075,10 @@ async function executeRenderPipeline(input: {
         height: outputHeight,
       }),
     );
+    await commitArtifactTransaction(artifactTransaction, () => {
+      assertRenderActive?.();
+      assertNotAborted();
+    });
 
     const totalElapsed = Date.now() - pipelineStart;
 
@@ -6134,16 +6172,12 @@ async function executeRenderPipeline(input: {
       // directory, not a single file — the captured frames already live in
       // `framesDir` under workDir during a debug run anyway, and an HLS
       // render's pre-segmentation `video-only.mp4` is already in workDir.
-      if (!isPngSequence && !isHls && existsSync(stagedOutputPath)) {
+      if (!isPngSequence && !isHls && existsSync(outputPath)) {
         const debugOutput = join(workDir, `output${videoExt}`);
-        copyFileSync(stagedOutputPath, debugOutput);
+        copyFileSync(outputPath, debugOutput);
       }
     }
 
-    await commitArtifactTransaction(artifactTransaction, () => {
-      assertRenderActive?.();
-      assertNotAborted();
-    });
     job.outputPath = outputPath;
     updateJobStatus(job, "complete", "Render complete", 100, onProgress);
     await eventPublisher.flush();
