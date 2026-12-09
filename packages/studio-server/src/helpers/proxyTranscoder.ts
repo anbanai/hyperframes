@@ -69,7 +69,7 @@ import {
  * dropped from the queue or its ffmpeg is killed.
  */
 
-export const PROXY_PARAMS_VERSION = "v8";
+export const PROXY_PARAMS_VERSION = "v9";
 const STILL_ENCODING = "jpeg-matrix";
 
 export const CACHE_DIR_NAME = ".transcode-cache";
@@ -385,7 +385,7 @@ export function clearPlaybackThrottleForTest(): void {
 }
 
 const hasRoom = (job: ProxyJob) =>
-  (isPlaybackActive() ? activeTranscodes < 1 : activeTranscodes < MAX_CONCURRENT_TRANSCODES) ||
+  activeTranscodes < (isPlaybackActive() ? PLAYING_TRANSCODES : MAX_CONCURRENT_TRANSCODES) ||
   (job.priority && activePriority === 0);
 
 function takeSlot(job: ProxyJob): void {
@@ -868,7 +868,7 @@ async function keptPieces(
 const removeAll = (paths: string[]) => Promise.all(paths.map((path) => rm(path, { force: true })));
 
 const KEYFRAME_EVERY_SECOND_ARGS = ["-force_key_frames", "expr:gte(t,n_forced*1)"];
-// Fixed recipe; changing either array means bumping PROXY_PARAMS_VERSION.
+// Fixed recipe (a change bumps PROXY_PARAMS_VERSION); passthrough stops mp4 repeating frames up to 1000 a second.
 const H264_ARGS = [
   "-c:v",
   "libx264",
@@ -886,17 +886,21 @@ const H264_ARGS = [
   "18",
   "-preset",
   "veryfast",
+  "-fps_mode",
+  "passthrough",
   "-c:a",
   "aac",
   "-movflags",
   "+faststart",
 ];
 const CORES = availableParallelism();
+const PLAYING_TRANSCODES = CORES >= 8 ? 2 : 1;
+const THREADS_CEILING = 16;
 const MAX_ENCODE_THREADS = boundedEnvInteger(
   "HYPERFRAMES_PROXY_THREADS",
-  Math.max(1, Math.min(4, Math.floor(CORES / 2))),
+  Math.max(1, Math.min(THREADS_CEILING, Math.floor(CORES / 2))),
   1,
-  16,
+  THREADS_CEILING,
 );
 
 /** Caps ffmpeg encode threads for every proxy caller so playback keeps cores free. */

@@ -230,6 +230,9 @@ async function mockWindowsReadLock(filePath: string) {
   };
 }
 
+/** The core count the next loadModule's transcoder sees; undefined is the machine's own. */
+let coresForNextLoad: number | undefined;
+
 async function loadModule(
   spawn: SpawnImpl,
   ffmpegPath: string | undefined,
@@ -242,6 +245,16 @@ async function loadModule(
   audioStream?: number,
 ): Promise<typeof import("./proxyTranscoder.js")> {
   vi.resetModules();
+  const cores = coresForNextLoad;
+  if (cores === undefined) vi.doUnmock("node:os");
+  else
+    vi.doMock("node:os", async (importOriginal) => {
+      const mocked = {
+        ...(await importOriginal<typeof import("node:os")>()),
+        availableParallelism: () => cores,
+      };
+      return { ...mocked, default: mocked };
+    });
   vi.doMock("@hyperframes/core/preview-proof", () => ({ previewToken: () => token }));
   vi.doMock("./windowsReadLock.js", async (importOriginal) => ({
     ...(await importOriginal<typeof import("./windowsReadLock.js")>()),
@@ -1907,7 +1920,7 @@ describe("resolveProxy on a long source", () => {
     expect(calls).toHaveLength(side);
     for (const call of calls) {
       expect(call.args[call.args.indexOf("-threads") + 1]).toBe(
-        String(Math.min(4, Math.floor(cores / workers))),
+        String(Math.max(1, Math.min(16, Math.floor(cores / 2), Math.floor(cores / workers)))),
       );
     }
     calls[0]!.proc.stdout.emit("data", Buffer.from("out_time_us=4000000\n"));
@@ -2067,6 +2080,7 @@ describe("resolveProxy", () => {
     expect(call.args).toContain("18");
     expect(call.args).toContain("-preset");
     expect(call.args).toContain("veryfast");
+    expect(call.args[call.args.indexOf("-fps_mode") + 1]).toBe("passthrough");
     expect(call.args).toContain("-movflags");
     expect(call.args).toContain("+faststart");
     expect(call.args).toContain("-c:a");
@@ -2140,7 +2154,7 @@ describe("resolveProxy", () => {
     expect(args).not.toContain("-row-mt");
     expect(args).toContain("-cpu-used");
     expect(args[args.indexOf("-threads") + 1]).toBe(
-      String(Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)))),
+      String(Math.max(1, Math.min(16, Math.floor(availableParallelism() / 2)))),
     );
     expect(args).not.toContain("-movflags");
     expect(args).not.toContain("+faststart");
@@ -2170,24 +2184,32 @@ describe("resolveProxy", () => {
 
   // fails without the fix: libx264 had no -threads cap, foreground encodes ran at normal OS priority,
   // and playback did not cap concurrent proxy transcodes to one at a time.
-  it("caps libx264 threads on every h264 proxy encode so a copy leaves cores free for playback", async () => {
-    const { spawn, calls } = createSpawnSpy();
-    const { resolveProxy } = await loadModule(spawn, FFMPEG_PATH);
-    const projectDir = tmpProject();
-    const sourcePath = join(projectDir, "clip.mov");
-    writeFileSync(sourcePath, "source-bytes");
+  // fails without the fix: a copy used at most 4 threads however many cores the machine had.
+  it.each([
+    [4, "2"],
+    [16, "8"],
+    [64, "16"],
+  ])(
+    "gives each h264 proxy encode half of %i cores, at most 16 threads",
+    async (cores, threads) => {
+      const { spawn, calls } = createSpawnSpy();
+      coresForNextLoad = cores;
+      const { resolveProxy } = await loadModule(spawn, FFMPEG_PATH).finally(() => {
+        coresForNextLoad = undefined;
+      });
+      const projectDir = tmpProject();
+      const sourcePath = join(projectDir, "clip.mov");
+      writeFileSync(sourcePath, "source-bytes");
 
-    const result = resolveProxy(projectDir, sourcePath, "h264");
-    await flush();
+      const result = resolveProxy(projectDir, sourcePath, "h264");
+      await flush();
 
-    const args = calls[0]!.args;
-    expect(args).toContain("-threads");
-    expect(args[args.indexOf("-threads") + 1]).toBe(
-      String(Math.max(1, Math.min(4, Math.floor(availableParallelism() / 2)))),
-    );
-    succeed(calls[0]!);
-    await result;
-  });
+      const args = calls[0]!.args;
+      expect(args[args.indexOf("-threads") + 1]).toBe(threads);
+      succeed(calls[0]!);
+      await result;
+    },
+  );
 
   it("sets below-normal OS priority on active proxy encodes and lowest priority on background encodes", async () => {
     const setPriority = vi.spyOn(os, "setPriority").mockImplementation(() => {});
@@ -2254,7 +2276,10 @@ describe("resolveProxy", () => {
 
   it("runs at most one proxy transcode at a time while the preview is playing", async () => {
     const { spawn, calls } = createSpawnSpy();
-    const { resolveProxy } = await loadModule(spawn, FFMPEG_PATH);
+    coresForNextLoad = 4;
+    const { resolveProxy } = await loadModule(spawn, FFMPEG_PATH).finally(() => {
+      coresForNextLoad = undefined;
+    });
     const projectDir = tmpProject();
     const a = join(projectDir, "playing-a.mp4");
     const b = join(projectDir, "playing-b.mp4");
@@ -2280,9 +2305,36 @@ describe("resolveProxy", () => {
     await second;
   });
 
+  // fails without the fix: while the preview played, a machine of any size made one copy at a time.
+  it("runs two proxy transcodes at a time while the preview is playing on 8 or more cores", async () => {
+    const { spawn, calls } = createSpawnSpy();
+    coresForNextLoad = 8;
+    const { resolveProxy } = await loadModule(spawn, FFMPEG_PATH).finally(() => {
+      coresForNextLoad = undefined;
+    });
+    const projectDir = tmpProject();
+    const copies = ["a", "b", "c"].map((name) => {
+      const source = join(projectDir, `eight-${name}.mp4`);
+      writeFileSync(source, `source-bytes-eight-${name}`);
+      return resolveProxy(projectDir, source, "h264", undefined, { priority: true, playing: true });
+    });
+    await flush();
+
+    expect(calls).toHaveLength(2);
+    succeed(calls[0]!);
+    await flush();
+    expect(calls).toHaveLength(3);
+    succeed(calls[1]!);
+    succeed(calls[2]!);
+    await Promise.all(copies);
+  });
+
   it("lets a priority on-screen copy start immediately instead of queuing behind a background copy while playing", async () => {
     const { spawn, calls } = createSpawnSpy();
-    const { resolveProxy } = await loadModule(spawn, FFMPEG_PATH);
+    coresForNextLoad = 4;
+    const { resolveProxy } = await loadModule(spawn, FFMPEG_PATH).finally(() => {
+      coresForNextLoad = undefined;
+    });
     const projectDir = tmpProject();
     const bgA = join(projectDir, "bg-a.mp4");
     const bgB = join(projectDir, "bg-b.mp4");

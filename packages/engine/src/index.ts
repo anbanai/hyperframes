@@ -199,7 +199,11 @@ export {
   type CaptureFailureKind,
   type CaptureWorkerDiagnostic,
 } from "./services/captureFailure.js";
-export { PageScriptBusyError, sessionFailure } from "./services/pageResponsiveness.js";
+export {
+  PageScriptBusyError,
+  isPageScriptBusyError,
+  sessionFailure,
+} from "./services/pageResponsiveness.js";
 export { createStallClock, type StallClock } from "./utils/stallClock.js";
 export {
   createChromeMemorySampler,
@@ -419,6 +423,7 @@ export {
   assertSwiftShader,
   readWebGlVendorInfo,
   SwiftShaderAssertionError,
+  NoWebGlContextError,
   BROWSER_GPU_NOT_SOFTWARE,
 } from "./utils/assertSwiftShader.js";
 
@@ -430,6 +435,7 @@ export {
 
 export {
   answerOwnLoopbackHostOnly,
+  answerPageLoadsFromOwnOriginOnly,
   isOwnLoopbackHost,
   refuseSignInReturns,
   SAME_ORIGIN_FRAMING_HEADERS,
@@ -542,6 +548,7 @@ export {
   alphaPlaneToGrey,
   greyToAlphaPlane,
   premultipliedToRgba64le,
+  splitRgba64le,
   type AlphaPlane,
   parseTransformMatrix,
   roundedRectAlpha,

@@ -69,7 +69,7 @@ import {
   type ShownBox,
   cpuBudget,
 } from "@hyperframes/engine";
-import { defaultLogger } from "../../logger.js";
+import { defaultLogger, type ProducerLogger, withLogFields } from "../../logger.js";
 import { settleSetupRejectedCode } from "../safeRenderErrorCode.js";
 import {
   applyRenderWarningPolicy,
@@ -252,6 +252,7 @@ export interface RenderChunkOptions {
    */
   maxCaptureWorkers?: number;
   interleaveCapture?: boolean;
+  logger?: ProducerLogger;
 }
 
 export function interleavesCapture(overlapping: boolean, options?: RenderChunkOptions): boolean {
@@ -685,7 +686,7 @@ export async function renderChunk(
   options?: RenderChunkOptions,
 ): Promise<EffectiveChunkResult> {
   const start = Date.now();
-  const log = defaultLogger;
+  const log = withLogFields(options?.logger ?? defaultLogger, { chunkIndex });
 
   // ── Read + validate the plan ──
   const planJsonPath = join(planDir, "plan.json");
@@ -1245,6 +1246,7 @@ export async function renderChunk(
         });
         blendWarnings.push(...layered.warnings);
         if (layered.hdrPerf) layeredPerf = finalizeHdrPerf(layered.hdrPerf);
+        launchCaptureMode = "screenshot";
         return "screenshot";
       };
       captureMode = await runCaptureWithScreenshotFallback({
@@ -1339,7 +1341,6 @@ export async function renderChunk(
           return effective;
         },
         resetForScreenshotRetry: async () => {
-          launchCaptureMode = undefined;
           await overlap.current?.abort();
           overlap.current = null;
           // A mode switch is a whole-chunk retry. Do not allow successfully
