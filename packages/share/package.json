@@ -1,6 +1,6 @@
 {
   "name": "@hyperframes/share",
-  "version": "0.10.24",
+  "version": "0.10.25",
   "description": "Shared review identity, version upload and sharing state for HyperFrames hosts",
   "license": "Apache-2.0",
   "repository": {
@@ -107,6 +107,11 @@
       "import": "./src/reviewVersionSentences.mjs",
       "types": "./dist/reviewVersionSentences.d.mts",
       "default": "./src/reviewVersionSentences.mjs"
+    },
+    "./signInReturn.mjs": {
+      "import": "./src/signInReturn.mjs",
+      "types": "./dist/signInReturn.d.mts",
+      "default": "./src/signInReturn.mjs"
     },
     "./signedInRequest.mjs": {
       "import": "./src/signedInRequest.mjs",
